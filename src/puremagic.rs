@@ -5,6 +5,7 @@ mod circuit;
 mod cultivation;
 #[allow(dead_code)]
 mod frame;
+mod hold;
 mod node;
 mod pauliproduct;
 mod scheduler;
@@ -109,6 +110,21 @@ struct Args {
         "  paths:    plot paths for first 100 lcycles in subdirectory <CIRCUIT_FNAME>.paths")
     )]
     plot: Vec<String>,
+    /// Radiation-burst onsets per patch per lcycle; 0 turns merge holds off. A
+    /// product that a burst reaches is held open for --hold-len lcycles.
+    #[arg(long, default_value = "0")]
+    hold_rate: f64,
+    /// Lcycles a product stays held after a burst reaches it.
+    #[arg(long, default_value = "3")]
+    hold_len: usize,
+    /// Grid units (tiles) around its starting patch that a burst also reaches;
+    /// 0 reaches only that patch.
+    #[arg(long, default_value = "0")]
+    hold_radius: f64,
+    /// Seed for the burst onsets, separate from the scheduler's. Default: the
+    /// --rseed value
+    #[arg(long)]
+    hold_seed: Option<u64>,
 }
 
 /// Parses the `START:END` argument of `--plot-layers` and `--plot-qubits`.
@@ -192,6 +208,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.cycle_times {
         sched.enable_cycle_times();
     }
+    if args.hold_rate > 0.0 {
+        sched.enable_holds(
+            args.hold_rate,
+            args.hold_len,
+            args.hold_seed.unwrap_or(args.common.rseed),
+            args.hold_radius,
+        );
+    }
     let (tot_lcycles, n_scheduled) = sched.sched_circuit()?;
     if args.cycle_times {
         let stem =
@@ -213,6 +237,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     println!("Parallelism: {:.3}x", n_scheduled as f64 / tot_lcycles as f64);
+    if let Some(h) = sched.hold.as_ref() {
+        let s = &h.stats;
+        let held: usize = h.held_log.values().flatten().map(|(_, n)| n).sum();
+        println!(
+            "Merge holds: rate {:e} per patch per lcycle, {} lcycles each, radius {} ({:.1} patches per burst)",
+            h.rate,
+            h.len,
+            h.radius,
+            h.mean_reach()
+        );
+        println!(
+            "  {} bursts, {} on busy patches, {} merges held, {} restarts, {} lcycles held",
+            s.bursts, s.bursts_on_busy, s.merges_held, s.restarts, held
+        );
+    }
 
     let max_parallelism_estimate = (n_products + est.n_t_gates / 2) as f64 / est.lmin as f64;
     println!("Max parallelism estimate: {:.3}", max_parallelism_estimate);

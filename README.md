@@ -76,6 +76,10 @@ Run with `-h` to see all options.
 | `-l, --log-scheduler <LEVEL>` | `none` | Scheduler trace log level: `none`, `info`, or `debug`; only populated in debug builds |
 | `-I, --show-product-ids` | off | Show product IDs instead of Pauli terms in circuit plots |
 | `-p, --plot <LIST>` | *(none)* | Comma-separated plot options: `topo`, `circuit`, `coupling`, `cstats`, `paths` |
+| `--hold-rate <F>` | `0` | Merge holds: radiation-burst onsets per patch per lcycle; 0 turns holds off (see below) |
+| `--hold-len <N>` | `3` | Lcycles a product hit by a burst is held open |
+| `--hold-radius <F>` | `0` | Grid units around its starting patch that a burst also reaches; 0 is one patch |
+| `--hold-seed <N>` | *(the `--rseed` value)* | Seed of the burst stream, separate from the scheduler's |
 
 ### Basic Examples
 
@@ -89,6 +93,26 @@ Run with `-h` to see all options.
 # Generate plots of topology, circuit layers, and scheduling paths
 ./target/release/puremagic --circuit circuit.trans --plot topo,circuit,cstats,paths
 ```
+
+### Merge holds
+
+`--hold-rate` models a lattice-surgery merge that is held open while a radiation burst decays.
+Burst onsets are drawn independently for every patch in every lcycle, at the given rate. A burst
+reaches its own patch and, with `--hold-radius r`, every patch within `r` grid units of it. A
+product executing on a patch the burst reaches is paused for `--hold-len` lcycles: its patches stay
+reserved, its remaining lcycles wait, and its children are unlocked that many lcycles late. A burst
+that reaches a product already on hold restarts the hold.
+
+Bursts on idle patches do not change the schedule, and the logical errors a burst causes are not
+modelled. Onsets come from their own random stream (`--hold-seed`), so with `--hold-rate 0` the
+schedule is identical to a run without the option. The run ends with two lines of hold statistics.
+
+```bash
+./target/release/puremagic --circuit circuit.trans -u --hold-rate 1e-5 --hold-len 51 --hold-radius 1
+```
+
+`data_processing/hold_sweep.py` runs a circuit with and without holds over many seeds and reports
+the paired increase in lcycles with a 95% interval.
 
 ## Circuit Format
 

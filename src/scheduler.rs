@@ -5,6 +5,7 @@ use crate::cultivation::CultivationManager;
 use crate::debug_sched;
 use crate::fn_timer;
 use crate::frame::{Added, CorrectionFrame, Pass, sorted};
+use crate::hold::{HeldMerge, HoldModel};
 use crate::info_sched;
 use crate::node::NodeType;
 use crate::pauliproduct::{GateType, Operator, PauliProduct};
@@ -269,12 +270,12 @@ pub(crate) struct Scheduler {
     /// Schedule trace for independent validation (`--trace`), see `enable_trace`.
     trace: Option<BufWriter<File>>,
     /// Footprint and magic node of this lcycle's T gates routed by A* without a
-    /// tree, which `pp_paths` cannot carry; only filled while tracing.
+    /// tree, which `pp_paths` cannot carry; only filled while tracing or holding merges.
     trace_untreed: HashMap<i32, (Vec<u16>, u16)>,
     /// Wall-clock time of each `schedule_lcycle` call in ns (`--cycle-times`).
     cycle_times: Option<Vec<u64>>,
     /// Footprint of this lcycle's other products scheduled without a tree
-    /// (precomputed, carried forward, S/SX, M); only filled while tracing.
+    /// (precomputed, carried forward, S/SX, M); only filled while tracing or holding merges.
     trace_fp: HashMap<i32, Vec<u16>>,
     /// For each injected correction, the creation number of the owed correction
     /// it removed, so a trace says which one; only filled while tracing.
@@ -349,6 +350,10 @@ pub(crate) struct Scheduler {
     /// `advance_clifford_state`/`check_clifford_repetitions` to treat these as complete,
     /// single-lcycle, zero-node events instead of ordinary 3-lcycle S/SX Cliffords.
     free_merged_products: HashSet<i32>,
+    /// Merges held open by radiation bursts (`--hold-rate`); `None` when off.
+    pub(crate) hold: Option<HoldModel>,
+    /// Burst onsets of the current lcycle, kept to reuse its allocation.
+    burst_buf: Vec<u16>,
 }
 
 impl Scheduler {
@@ -431,6 +436,8 @@ impl Scheduler {
             t_conjugated_bases: HashMap::new(),
             conjugated_t_products: HashSet::new(),
             free_merged_products: HashSet::new(),
+            hold: None,
+            burst_buf: Vec::new(),
         }
     }
 
@@ -471,7 +478,10 @@ impl Scheduler {
         let mut prev_pct_complete = 0usize;
         self.current_lcycle = 0;
         self.pp_paths = Vec::new();
-        while !self.pps_pending.is_empty() || !self.clifford_paths.is_empty() {
+        while !self.pps_pending.is_empty()
+            || !self.clifford_paths.is_empty()
+            || self.holds_pending()
+        {
             self.timers.start(self.loop_timer);
             self.current_lcycle += 1;
             info_sched!(
@@ -553,10 +563,12 @@ impl Scheduler {
                 }
             } else {
                 debug_sched!("Could not schedule anything on lcycle {}", self.current_lcycle);
+                self.idle_lcycle_holds();
                 // Only error if T gates are pending: pending Cliffords may just be waiting on a
                 // temporarily-blocked correction S gate and don't need magic to make progress.
                 let has_pending_t = self.pps_pending.iter().any(|pp| pp.gate_type.is_t());
                 if has_pending_t
+                    && !self.holds_pending()
                     && !(0..self.input.topo.n_nodes)
                         .any(|node_i| self.input.topo.is_cultivating(node_i as u16))
                 {
@@ -939,6 +951,7 @@ impl Scheduler {
         let clifford_carry: Vec<(i32, Vec<u16>, Option<Rc<TreeGraph>>)> = self
             .clifford_paths
             .values()
+            .filter(|(_, pp, _, _)| !self.hold.as_ref().is_some_and(|h| h.is_held(pp.id)))
             .map(|(_, pp, node_ids, opt_tree)| {
                 (pp.id, node_ids.clone(), opt_tree.as_ref().map(Rc::clone))
             })
@@ -946,7 +959,14 @@ impl Scheduler {
         for (pp_id, node_ids, opt_tree) in clifford_carry {
             self.carry_forward_path(pp_id, &node_ids, opt_tree);
         }
-        let carry_forward_count = self.clifford_paths.len();
+        if let Some(h) = self.hold.as_ref() {
+            let held: Vec<u16> = h.held_nodes().collect();
+            for &n in &held {
+                debug_assert!(!self.used[n as usize], "held patch {} reserved twice", n);
+            }
+            self.mark_nodes_used(&held);
+        }
+        let carry_forward_count = self.pp_paths.len();
         let tot_available = carry_forward_count + self.pps_pending.len();
         info_sched!("  Remaining to schedule: {}", self.pps_pending.len());
         self.sched_precomputed(plotting);
@@ -972,7 +992,7 @@ impl Scheduler {
                 // Only panic when T gates couldn't consume available magic; pending Cliffords
                 // whose correction S gate emission failed will simply retry next lcycle.
                 let has_pending_t = self.pps_pending.iter().any(|pp| pp.gate_type.is_t());
-                if has_pending_t {
+                if has_pending_t && !self.holds_pending() {
                     panic!(
                         "{}",
                         format!(
@@ -1360,7 +1380,7 @@ impl Scheduler {
                                 self.record_consumed_wait(id);
                                 self.consumed[id as usize] = true;
                             }
-                            if self.trace.is_some() && opt_graph.is_none() {
+                            if self.records_footprints() && opt_graph.is_none() {
                                 self.trace_untreed
                                     .insert(pp_id, (self.astar.last_path.clone(), id));
                             }
@@ -1513,9 +1533,13 @@ impl Scheduler {
     /// advance Clifford state, and process T-gate coin-flip outcomes.
     fn complete_lcycle(&mut self) -> io::Result<()> {
         let _timer = accum_start!(self.timers);
+        self.detect_holds();
         // Before T outcomes are processed, while each product's terminals still
         // reflect the basis it was routed with.
         self.write_trace_lcycle()?;
+        // write_trace_lcycle clears these only when tracing.
+        self.trace_untreed.clear();
+        self.trace_fp.clear();
         self.scheduled_ids_buf.clear();
         self.scheduled_ids_buf.extend(self.pp_paths.iter().map(|(id, _)| *id));
         self.pps_pending.retain(|pp| !self.scheduled_ids_buf.contains(&pp.id));
@@ -1529,6 +1553,7 @@ impl Scheduler {
             self.cultivation.t_products_remaining.saturating_sub(t_newly_scheduled);
         self.process_t_gate_outcomes();
         self.unlock_children();
+        self.release_holds();
         self.advance_clifford_state();
         debug_sched!(
             "After inserting previous lcycle cliffords, pps_to_sched len {}",
@@ -1605,6 +1630,11 @@ impl Scheduler {
                     None => continue,
                     _ => {}
                 }
+            }
+            // A product a burst reached this lcycle unlocks its children when its hold ends.
+            if let Some(m) = self.hold.as_mut().and_then(|h| h.held.get_mut(&pp_id)) {
+                m.unlock = true;
+                continue;
             }
             // Free-merged S products (see try_merge_s_correction) are single-lcycle,
             // zero-node events - fall straight through to unlocking their children.
@@ -1730,6 +1760,132 @@ impl Scheduler {
         );
     }
 
+    /// Turns on merge holds (see [`crate::hold`]). Footprints are then recorded
+    /// for every product, as tracing records them, so that a burst can find them.
+    pub(crate) fn enable_holds(&mut self, rate: f64, len: usize, seed: u64, radius: f64) {
+        let mut h = HoldModel::new(rate, len, seed);
+        let pos: Vec<(f32, f32)> = self.input.topo.nodes.iter().map(|n| n.pos).collect();
+        h.set_radius(radius, &pos);
+        self.hold = Some(h);
+        self.astar.record_path = true;
+    }
+
+    fn records_footprints(&self) -> bool {
+        self.trace.is_some() || self.hold.is_some()
+    }
+
+    /// The patches product `pp_id` occupies this lcycle.
+    fn footprint(&self, pp_id: i32, opt_tree: &Option<Rc<TreeGraph>>) -> Vec<u16> {
+        match opt_tree {
+            Some(t) => t.iter_nodes().collect(),
+            None => match self.trace_untreed.get(&pp_id) {
+                Some((n, _)) => n.clone(),
+                None => self.trace_fp.get(&pp_id).cloned().unwrap_or_default(),
+            },
+        }
+    }
+
+    /// Draws this lcycle's burst onsets, holds every product scheduled this
+    /// lcycle that a burst reaches, and restarts the hold of any held product a
+    /// burst reaches. Call once per lcycle, before `unlock_children`.
+    fn detect_holds(&mut self) {
+        let n_nodes = self.input.topo.n_nodes;
+        let lcycle = self.current_lcycle;
+        let mut onsets = std::mem::take(&mut self.burst_buf);
+        let Some(h) = self.hold.as_mut() else { return };
+        h.onsets(lcycle, n_nodes, &mut onsets);
+        if onsets.is_empty() {
+            self.burst_buf = onsets;
+            return;
+        }
+        let mut hit = vec![false; n_nodes];
+        for &n in &onsets {
+            h.mark(n, &mut hit);
+        }
+        let len = h.len;
+        for m in h.held.values_mut() {
+            if m.nodes.iter().any(|&n| hit[n as usize]) {
+                m.until = lcycle + len;
+                h.stats.restarts += 1;
+            }
+        }
+        let mut fresh: Vec<(i32, Vec<u16>)> = Vec::new();
+        for (pp_id, opt_tree) in &self.pp_paths {
+            let nodes = self.footprint(*pp_id, opt_tree);
+            if nodes.iter().any(|&n| hit[n as usize]) {
+                fresh.push((*pp_id, nodes));
+            }
+        }
+        let h = self.hold.as_mut().unwrap();
+        let mut busy = vec![false; n_nodes];
+        for n in h.held_nodes() {
+            busy[n as usize] = true;
+        }
+        debug_assert!(
+            self.pp_paths.iter().all(|(pp_id, opt_tree)| opt_tree.is_some()
+                || self.trace_untreed.contains_key(pp_id)
+                || self.trace_fp.contains_key(pp_id)
+                || self.free_merged_products.contains(pp_id)),
+            "a product was scheduled without a recorded footprint, so no burst can reach it"
+        );
+        for (b, &u) in busy.iter_mut().zip(&self.used) {
+            *b |= u;
+        }
+        let mut reached = vec![false; n_nodes];
+        h.stats.bursts_on_busy += onsets
+            .iter()
+            .filter(|&&n| {
+                reached.iter_mut().for_each(|r| *r = false);
+                h.mark(n, &mut reached);
+                reached.iter().zip(&busy).any(|(&r, &b)| r && b)
+            })
+            .count();
+        for (pp_id, nodes) in fresh {
+            h.stats.merges_held += 1;
+            h.held.insert(
+                pp_id,
+                HeldMerge { nodes, until: lcycle + len, start: lcycle, unlock: false },
+            );
+        }
+        self.burst_buf = onsets;
+    }
+
+    /// Ends the holds that end this lcycle and unlocks the children of the
+    /// products they kept, into `children_buf`. Call after `unlock_children`.
+    fn release_holds(&mut self) {
+        let Some(h) = self.hold.as_mut() else { return };
+        for pp_id in h.release(self.current_lcycle) {
+            let children: Vec<i32> = self.input.circuit.product(pp_id).children.clone();
+            for child_id in children {
+                self.remaining_parents[child_id as usize] -= 1;
+                if self.remaining_parents[child_id as usize] == 0
+                    && !self.children_buf.contains(&child_id)
+                {
+                    self.children_buf.push(child_id);
+                }
+            }
+        }
+    }
+
+    /// Lets an lcycle in which nothing could be scheduled pass for the held
+    /// products: draws its onsets and releases the holds that end in it.
+    fn idle_lcycle_holds(&mut self) {
+        if self.hold.is_none() {
+            return;
+        }
+        self.pp_paths.clear();
+        self.detect_holds();
+        self.children_buf.clear();
+        self.release_holds();
+        self.pps_pending
+            .extend(self.children_buf.iter().map(|&id| self.input.circuit.product(id).clone()));
+    }
+
+    /// Whether any product is still held open.
+    fn holds_pending(&self) -> bool {
+        self.hold.as_ref().is_some_and(|h| !h.held.is_empty())
+    }
+
     pub(crate) fn enable_trace(&mut self, fname: &str) -> io::Result<()> {
         let mut w = BufWriter::new(File::create(fname)?);
         let topo = &self.input.topo;
@@ -1756,7 +1912,7 @@ impl Scheduler {
 
     #[inline]
     fn trace_footprint(&mut self, pp_id: i32, nodes: &[u16]) {
-        if self.trace.is_some() {
+        if self.records_footprints() {
             self.trace_fp.insert(pp_id, nodes.to_vec());
         }
     }
@@ -1986,10 +2142,23 @@ impl Scheduler {
             }
         }
         let mut errors = Vec::new();
+        // A held product resumes after its holds, so its lcycles span them too.
+        // A hold that starts in a product's last lcycle delays only its children.
+        let held = |pp_id: &i32, last: usize| -> usize {
+            self.hold
+                .as_ref()
+                .and_then(|h| h.held_log.get(pp_id))
+                .map(|v| v.iter().filter(|(s, _)| *s < last).map(|(_, n)| n).sum())
+                .unwrap_or(0)
+        };
+        let spans = |l: &[usize], pp_id: &i32| {
+            let last = l[l.len() - 1];
+            last - l[0] == l.len() - 1 + held(pp_id, last)
+        };
         for (pp_id, lcycles) in &cx_counts {
             let pp = self.input.circuit.product(*pp_id);
             if pp.gate_type.is_cx() {
-                if lcycles.len() != 2 || lcycles[0] != lcycles[1] - 1 {
+                if lcycles.len() != 2 || !spans(lcycles, pp_id) {
                     errors.push(format!("  product {} not scheduled 2x {:?}", pp, lcycles));
                 }
             }
@@ -2004,10 +2173,7 @@ impl Scheduler {
                     ));
                 }
             } else if pp.gate_type.is_s() || pp.gate_type.is_sx() {
-                if lcycles.len() != 3
-                    || lcycles[0] != lcycles[1] - 1
-                    || lcycles[1] != lcycles[2] - 1
-                {
+                if lcycles.len() != 3 || !spans(lcycles, pp_id) {
                     errors.push(format!("  product {} not scheduled 3x {:?}", pp, lcycles));
                 }
             }
@@ -2626,5 +2792,50 @@ mod tests {
         let tot_entries: usize = sched.lcycle_scheduled.iter().map(|(_, ids)| ids.len()).sum();
         assert_eq!(tot_entries, 3, "3 lcycles for the SX gate and nothing else");
         assert_eq!(sched.frame.pass_rotation(&[op(0, 'X')], 0), Pass::Run(vec![op(0, 'Z')]));
+    }
+
+    const HOLD_LINES: &[&str] = &["+X___<T>", "+Z___<T>", "+_X__<T>", "+_Z__<T>", "+XX__<T>"];
+
+    #[test]
+    fn holds_that_never_fire_leave_the_schedule_unchanged() {
+        let mut plain = build_scheduler(HOLD_LINES, 3);
+        plain.sched_circuit().expect("sched_circuit failed");
+        let mut held = build_scheduler(HOLD_LINES, 3);
+        held.enable_holds(1e-12, 50, 7, 0.0);
+        held.sched_circuit().expect("sched_circuit failed");
+        assert_eq!(held.hold.as_ref().unwrap().stats.bursts, 0);
+        assert_eq!(plain.lcycle_scheduled, held.lcycle_scheduled);
+    }
+
+    #[test]
+    fn held_products_finish_and_delay_the_schedule() {
+        let mut plain = build_scheduler(HOLD_LINES, 3);
+        plain.sched_circuit().expect("sched_circuit failed");
+        let mut held = build_scheduler(HOLD_LINES, 3);
+        held.enable_holds(0.2, 2, 11, 0.0);
+        held.sched_circuit().expect("sched_circuit failed");
+        let h = held.hold.as_ref().unwrap();
+        assert!(h.stats.merges_held > 0, "no product was held");
+        assert!(h.held.is_empty(), "a hold outlived the schedule");
+        let mut ids: Vec<i32> =
+            held.lcycle_scheduled.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), HOLD_LINES.len(), "every product is scheduled");
+        let last = |s: &Scheduler| s.lcycle_scheduled.iter().map(|(l, _)| *l).max().unwrap();
+        assert!(last(&held) > last(&plain), "holds should lengthen the schedule");
+    }
+
+    #[test]
+    fn a_wider_burst_reaches_more_patches() {
+        let mut sched = build_scheduler(HOLD_LINES, 3);
+        sched.enable_holds(0.01, 3, 1, 1.5);
+        let h = sched.hold.as_ref().unwrap();
+        assert!(h.mean_reach() > 1.0, "radius 1.5 should reach the neighbouring patches");
+        let n = sched.input.topo.n_nodes;
+        let mut hit = vec![false; n];
+        h.mark(0, &mut hit);
+        assert!(hit[0], "a burst reaches the patch it starts on");
+        assert!(hit.iter().filter(|&&b| b).count() > 1, "and at least one other patch");
     }
 }
