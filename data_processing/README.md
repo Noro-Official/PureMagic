@@ -32,6 +32,9 @@ they import. Generated `*.png`/`*.out` files in this directory are gitignored, n
   Sparse and Compact architectures for a given number of data qubits.
 - **`mcmc_cultivation.py`** -- MCMC simulation of the magic-state cultivation time distribution
   (survival fractions from Gidney et al.).
+- **`hold_sweep.py`** -- Measures the throughput cost of merge holds (`--hold-rate`). Runs each
+  circuit with and without holds on the same seeds and summarizes the paired increase in lcycles,
+  with a 95% interval, per circuit, rate and hold length.
 - **`analyze_wisq.py`** -- Counts steps and IDs (total and per-step average) in wisq JSON output.
 
 ## Plotting and tables
